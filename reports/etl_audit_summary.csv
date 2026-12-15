@@ -1,0 +1,21 @@
+metric,value
+dataset,UCI Online Retail (Dataset ID #352)
+total_raw_rows,541909
+exact_duplicate_rows_involved,10147
+duplicate_rows_removed,5268
+rows_after_dedup,536641
+cancellation_or_negative_qty_rows,10624
+invalid_unit_price_rows,1181
+missing_customer_id_raw_rows,135080
+missing_customer_id_raw_pct,24.93
+valid_sales_rows,524878
+valid_sales_with_customer_id,392692
+valid_sales_missing_customer_id,132186
+valid_orders_count,19960
+return_orders_count,3836
+gross_revenue,10642110.8
+returns_value,-893979.73
+net_revenue,9748131.07
+aov_gross,533.17
+return_rate_pct,8.4
+total_pipeline_time_ms,6751.6

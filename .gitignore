@@ -1,0 +1,32 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Large Data & Database files (keep raw/processed datasets & DuckDB binaries local)
+data/raw/*.xlsx
+data/raw/*.csv
+data/raw/*.zip
+data/processed/*.parquet
+data/processed/*.duckdb
+data/processed/*.duckdb.wal
+*.duckdb
+*.duckdb.wal
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
