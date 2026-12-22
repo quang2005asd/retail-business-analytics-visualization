@@ -1,0 +1,294 @@
+"""Dimensional Star Schema builder on DuckDB.
+
+Transforms cleaned staging tables (`stg_valid_sales`, `stg_returns`) into a
+Kimball-style Star Schema:
+- Dimensions: `dim_date`, `dim_product`, `dim_customer`, `dim_region`
+- Fact table: `fact_sales` (unified valid sales + returns with `is_return` flag)
+- Pre-aggregated OLAP summary: `agg_sales_daily`
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import duckdb
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DB_PATH = PROJECT_ROOT / "data" / "processed" / "retail_clean.duckdb"
+REPORTS_DIR = PROJECT_ROOT / "reports"
+
+
+def build_star_schema(db_path: Path = DB_PATH) -> dict:
+    """Build Star Schema tables in DuckDB and verify revenue reconciliation."""
+    if not db_path.exists():
+        raise FileNotFoundError(
+            f"DuckDB database not found at {db_path}. Run backend/etl/audit_and_rfm.py first."
+        )
+
+    t0 = time.perf_counter()
+    con = duckdb.connect(str(db_path))
+
+    # Drop existing Star Schema objects cleanly for idempotency
+    con.execute("DROP TABLE IF EXISTS agg_sales_daily")
+    con.execute("DROP TABLE IF EXISTS fact_sales")
+    con.execute("DROP TABLE IF EXISTS dim_date")
+    con.execute("DROP TABLE IF EXISTS dim_product")
+    con.execute("DROP TABLE IF EXISTS dim_customer")
+    con.execute("DROP TABLE IF EXISTS dim_region")
+
+    # 1. Unified staging view (valid sales + returns)
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP VIEW stg_all_transactions AS
+        SELECT
+            InvoiceNo,
+            StockCode,
+            COALESCE(NULLIF(TRIM(Description), ''), 'UNKNOWN PRODUCT') AS Description,
+            Quantity,
+            InvoiceDate,
+            UnitPrice,
+            COALESCE(NULLIF(TRIM(CustomerID), ''), 'UNKNOWN') AS CustomerID,
+            COALESCE(NULLIF(TRIM(Country), ''), 'Unspecified') AS Country,
+            is_missing_customer,
+            line_amount,
+            FALSE AS is_return
+        FROM stg_valid_sales
+        UNION ALL
+        SELECT
+            InvoiceNo,
+            StockCode,
+            COALESCE(NULLIF(TRIM(Description), ''), 'UNKNOWN PRODUCT') AS Description,
+            Quantity,
+            InvoiceDate,
+            UnitPrice,
+            COALESCE(NULLIF(TRIM(CustomerID), ''), 'UNKNOWN') AS CustomerID,
+            COALESCE(NULLIF(TRIM(Country), ''), 'Unspecified') AS Country,
+            is_missing_customer,
+            line_amount,
+            TRUE AS is_return
+        FROM stg_returns
+        """
+    )
+
+    # 2. dim_date
+    con.execute(
+        """
+        CREATE TABLE dim_date AS
+        WITH distinct_dates AS (
+            SELECT DISTINCT CAST(InvoiceDate AS DATE) AS full_date
+            FROM stg_all_transactions
+        )
+        SELECT
+            CAST(STRFTIME(full_date, '%Y%m%d') AS INTEGER) AS date_key,
+            full_date,
+            EXTRACT('year' FROM full_date)::INTEGER AS year,
+            EXTRACT('quarter' FROM full_date)::INTEGER AS quarter,
+            EXTRACT('month' FROM full_date)::INTEGER AS month,
+            STRFTIME(full_date, '%Y-%m') AS year_month,
+            EXTRACT('day' FROM full_date)::INTEGER AS day,
+            EXTRACT('isodow' FROM full_date)::INTEGER AS day_of_week,
+            (EXTRACT('isodow' FROM full_date) IN (6, 7)) AS is_weekend
+        FROM distinct_dates
+        ORDER BY date_key
+        """
+    )
+
+    # 3. dim_product (keyword-based category mapping per syllabus 4.2)
+    con.execute(
+        """
+        CREATE TABLE dim_product AS
+        WITH ranked_desc AS (
+            SELECT
+                StockCode,
+                Description,
+                COUNT(*) AS cnt,
+                ROW_NUMBER() OVER (PARTITION BY StockCode ORDER BY COUNT(*) DESC, Description ASC) AS rn
+            FROM stg_all_transactions
+            GROUP BY StockCode, Description
+        ),
+        unique_products AS (
+            SELECT StockCode AS stock_code, Description AS description
+            FROM ranked_desc
+            WHERE rn = 1
+        )
+        SELECT
+            ROW_NUMBER() OVER (ORDER BY stock_code)::INTEGER AS product_key,
+            stock_code,
+            description,
+            CASE
+                WHEN REGEXP_MATCHES(UPPER(description), 'BAG|TOTE|PURSE|LUNCH BOX|SHOPPER') THEN 'Bags & Accessories'
+                WHEN REGEXP_MATCHES(UPPER(description), 'MUG|CUP|TEA|CAKE|PLATE|BOWL|JAR|GLASS|KITCHEN|CUTLERY|TRAY') THEN 'Kitchen & Dining'
+                WHEN REGEXP_MATCHES(UPPER(description), 'LIGHT|LANTERN|CANDLE|HOLDER|LAMP|T-LIGHT') THEN 'Lighting & Candles'
+                WHEN REGEXP_MATCHES(UPPER(description), 'CHRISTMAS|XMAS|TREE|SANTA|EASTER|PARTY|BUNTING|GARLAND') THEN 'Seasonal & Party'
+                WHEN REGEXP_MATCHES(UPPER(description), 'HEART|FRAME|SIGN|CLOCK|WALL|HANGING|VINTAGE|BOX|TIN') THEN 'Home Decor & Gifts'
+                WHEN REGEXP_MATCHES(UPPER(description), 'PEN|PENCIL|CARD|WRAP|PAPER|TAPE|STICKER|NOTEBOOK') THEN 'Stationery & Wrap'
+                ELSE 'General Merchandise'
+            END AS category
+        FROM unique_products
+        ORDER BY product_key
+        """
+    )
+
+    # 4. dim_region
+    con.execute(
+        """
+        CREATE TABLE dim_region AS
+        WITH distinct_countries AS (
+            SELECT DISTINCT Country AS country
+            FROM stg_all_transactions
+        )
+        SELECT
+            ROW_NUMBER() OVER (ORDER BY country)::INTEGER AS region_key,
+            country,
+            CASE
+                WHEN country = 'United Kingdom' THEN 'United Kingdom'
+                WHEN country IN (
+                    'France', 'Germany', 'EIRE', 'Spain', 'Netherlands', 'Belgium',
+                    'Switzerland', 'Portugal', 'Norway', 'Italy', 'Channel Islands',
+                    'Finland', 'Cyprus', 'Sweden', 'Austria', 'Denmark', 'Poland',
+                    'Greece', 'Czech Republic', 'Lithuania', 'Iceland', 'Malta',
+                    'European Community'
+                ) THEN 'Europe'
+                WHEN country IN ('Australia', 'Japan', 'Singapore', 'Hong Kong') THEN 'Asia-Pacific'
+                WHEN country IN ('USA', 'Canada', 'Brazil') THEN 'Americas'
+                ELSE 'Middle East & Other'
+            END AS region_group
+        FROM distinct_countries
+        ORDER BY region_key
+        """
+    )
+
+    # 5. dim_customer (customer_key = 0 reserved for UNKNOWN guest transactions)
+    con.execute(
+        """
+        CREATE TABLE dim_customer AS
+        WITH cust_country AS (
+            SELECT
+                CustomerID AS customer_id,
+                Country AS primary_country,
+                COUNT(*) AS cnt,
+                ROW_NUMBER() OVER (PARTITION BY CustomerID ORDER BY COUNT(*) DESC, Country ASC) AS rn
+            FROM stg_all_transactions
+            WHERE CustomerID <> 'UNKNOWN'
+            GROUP BY CustomerID, Country
+        ),
+        identified AS (
+            SELECT
+                ROW_NUMBER() OVER (ORDER BY customer_id)::INTEGER AS customer_key,
+                customer_id,
+                TRUE AS is_identified,
+                primary_country
+            FROM cust_country
+            WHERE rn = 1
+        )
+        SELECT
+            0::INTEGER AS customer_key,
+            'UNKNOWN' AS customer_id,
+            FALSE AS is_identified,
+            'Unspecified' AS primary_country
+        UNION ALL
+        SELECT * FROM identified
+        ORDER BY customer_key
+        """
+    )
+
+    # 6. fact_sales (controlled COGS assumption: 65% of revenue by default for demo margin)
+    con.execute(
+        """
+        CREATE TABLE fact_sales AS
+        SELECT
+            ROW_NUMBER() OVER (ORDER BY s.InvoiceDate, s.InvoiceNo, s.StockCode)::BIGINT AS sales_key,
+            s.InvoiceNo AS invoice_no,
+            d.date_key,
+            p.product_key,
+            c.customer_key,
+            r.region_key,
+            s.is_return,
+            s.Quantity::BIGINT AS quantity,
+            s.UnitPrice::DOUBLE AS unit_price,
+            ROUND(s.line_amount, 2) AS line_amount,
+            ROUND(s.line_amount * 0.65, 2) AS estimated_cost,
+            ROUND(s.line_amount * 0.35, 2) AS gross_profit,
+            s.InvoiceDate AS invoice_timestamp
+        FROM stg_all_transactions s
+        JOIN dim_date d ON CAST(s.InvoiceDate AS DATE) = d.full_date
+        JOIN dim_product p ON s.StockCode = p.stock_code
+        JOIN dim_customer c ON s.CustomerID = c.customer_id
+        JOIN dim_region r ON s.Country = r.country
+        """
+    )
+
+    # 7. Pre-aggregated OLAP table for sub-second dashboard cross-filtering
+    con.execute(
+        """
+        CREATE TABLE agg_sales_daily AS
+        SELECT
+            f.date_key,
+            d.full_date,
+            d.year,
+            d.quarter,
+            d.month,
+            d.year_month,
+            f.region_key,
+            r.country,
+            r.region_group,
+            p.category,
+            COUNT(DISTINCT CASE WHEN NOT f.is_return THEN f.invoice_no END) AS valid_orders,
+            COUNT(DISTINCT CASE WHEN f.is_return THEN f.invoice_no END) AS return_orders,
+            SUM(CASE WHEN NOT f.is_return THEN f.line_amount ELSE 0 END) AS gross_revenue,
+            SUM(CASE WHEN f.is_return THEN f.line_amount ELSE 0 END) AS returns_value,
+            SUM(f.line_amount) AS net_revenue,
+            SUM(f.gross_profit) AS gross_profit,
+            SUM(f.quantity) AS net_units
+        FROM fact_sales f
+        JOIN dim_date d ON f.date_key = d.date_key
+        JOIN dim_product p ON f.product_key = p.product_key
+        JOIN dim_region r ON f.region_key = r.region_key
+        GROUP BY
+            f.date_key, d.full_date, d.year, d.quarter, d.month, d.year_month,
+            f.region_key, r.country, r.region_group, p.category
+        """
+    )
+
+    # Reconciliation checks
+    stg_net = con.execute("SELECT ROUND(SUM(line_amount), 2) FROM stg_all_transactions").fetchone()[0]
+    fact_net = con.execute("SELECT ROUND(SUM(line_amount), 2) FROM fact_sales").fetchone()[0]
+    agg_net = con.execute("SELECT ROUND(SUM(net_revenue), 2) FROM agg_sales_daily").fetchone()[0]
+
+    counts = {
+        "dim_date": con.execute("SELECT COUNT(*) FROM dim_date").fetchone()[0],
+        "dim_product": con.execute("SELECT COUNT(*) FROM dim_product").fetchone()[0],
+        "dim_customer": con.execute("SELECT COUNT(*) FROM dim_customer").fetchone()[0],
+        "dim_region": con.execute("SELECT COUNT(*) FROM dim_region").fetchone()[0],
+        "fact_sales": con.execute("SELECT COUNT(*) FROM fact_sales").fetchone()[0],
+        "agg_sales_daily": con.execute("SELECT COUNT(*) FROM agg_sales_daily").fetchone()[0],
+    }
+
+    con.close()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+    summary = {
+        "table_row_counts": counts,
+        "staging_net_revenue": float(stg_net),
+        "fact_sales_net_revenue": float(fact_net),
+        "agg_daily_net_revenue": float(agg_net),
+        "reconciled_100pct": (
+            abs(float(stg_net) - float(fact_net)) < 0.01
+            and abs(float(stg_net) - float(agg_net)) < 0.01
+        ),
+        "build_time_ms": elapsed_ms,
+    }
+
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    (REPORTS_DIR / "star_schema_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return summary
+
+
+if __name__ == "__main__":
+    result = build_star_schema()
+    print("=== STAR SCHEMA BUILD SUMMARY ===")
+    print(json.dumps(result, indent=2, ensure_ascii=False))

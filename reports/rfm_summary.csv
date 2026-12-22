@@ -1,7 +1,7 @@
 segment,customer_count,avg_recency_days,avg_frequency,total_monetary
-VIP / Champions,991,12.3,10.8,5819772.3
-Loyal,1000,31.5,3.7,1467772.38
-Needs Attention,843,105.0,2.1,645360.09
-Hibernating,1123,218.3,1.1,525670.87
-At-Risk VIP,148,120.0,6.0,353053.52
-New / Potential,233,18.2,1.0,75579.73
+VIP / Champions,999,12.3,10.7,5667299.91
+Loyal,945,34.2,3.8,1236632.23
+At-Risk VIP,217,125.0,4.9,483865.44
+Needs Attention,771,110.2,2.0,445740.49
+Hibernating,1080,217.1,1.1,366040.72
+New / Potential,308,17.1,1.3,92169.77

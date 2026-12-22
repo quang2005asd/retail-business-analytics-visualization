@@ -21,8 +21,8 @@
   "duckdb_verification": {
     "duckdb_net_revenue": 9748131.07,
     "matches_polars_100pct": true,
-    "rfm_query_time_ms": 110.74,
+    "rfm_query_time_ms": 51.63,
     "rfm_total_customers": 4338
   },
-  "total_pipeline_time_ms": 6751.6
+  "total_pipeline_time_ms": 3316.31
 }
