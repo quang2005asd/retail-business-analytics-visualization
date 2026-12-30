@@ -258,10 +258,23 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
         """
     )
 
-    # Reconciliation checks
+    # Reconciliation checks + return rate by value (all vs physical products only)
     stg_net = con.execute("SELECT ROUND(SUM(line_amount), 2) FROM stg_all_transactions").fetchone()[0]
     fact_net = con.execute("SELECT ROUND(SUM(line_amount), 2) FROM fact_sales").fetchone()[0]
     agg_net = con.execute("SELECT ROUND(SUM(net_revenue), 2) FROM agg_sales_daily").fetchone()[0]
+
+    return_metrics = con.execute(
+        """
+        SELECT
+            ROUND(SUM(CASE WHEN NOT f.is_return THEN f.line_amount ELSE 0 END), 2) AS all_gross,
+            ROUND(SUM(CASE WHEN f.is_return THEN f.line_amount ELSE 0 END), 2) AS all_returns,
+            ROUND(SUM(CASE WHEN NOT f.is_return AND NOT p.is_non_product THEN f.line_amount ELSE 0 END), 2) AS prod_gross,
+            ROUND(SUM(CASE WHEN f.is_return AND NOT p.is_non_product THEN f.line_amount ELSE 0 END), 2) AS prod_returns
+        FROM fact_sales f
+        JOIN dim_product p ON f.product_key = p.product_key
+        """
+    ).fetchone()
+    all_gross, all_ret, prod_gross, prod_ret = [float(x) for x in return_metrics]
 
     counts = {
         "dim_date": con.execute("SELECT COUNT(*) FROM dim_date").fetchone()[0],
@@ -284,6 +297,14 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
             abs(float(stg_net) - float(fact_net)) < 0.01
             and abs(float(stg_net) - float(agg_net)) < 0.01
         ),
+        "return_rate_by_value": {
+            "all_transactions_gross": all_gross,
+            "all_transactions_returns": all_ret,
+            "all_transactions_return_rate_by_value_pct": round(abs(all_ret) / all_gross * 100, 2),
+            "physical_products_gross": prod_gross,
+            "physical_products_returns": prod_ret,
+            "physical_products_return_rate_by_value_pct": round(abs(prod_ret) / prod_gross * 100, 2),
+        },
         "build_time_ms": elapsed_ms,
     }
 

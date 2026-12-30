@@ -132,6 +132,28 @@ def run_abc_analysis(db_path: Path = DB_PATH) -> dict:
         ).to_arrow_table()
     )
 
+    reconciliation_row = con.execute(
+        """
+        WITH product_net AS (
+            SELECT
+                p.is_non_product,
+                ROUND(SUM(f.line_amount), 2) AS sku_net_rev
+            FROM fact_sales f
+            JOIN dim_product p ON f.product_key = p.product_key
+            GROUP BY p.product_key, p.is_non_product
+        )
+        SELECT
+            ROUND(COALESCE(SUM(CASE WHEN NOT is_non_product AND sku_net_rev > 0 THEN sku_net_rev END), 0), 2) AS abc_base_net_revenue,
+            ROUND(COALESCE(SUM(CASE WHEN is_non_product THEN sku_net_rev END), 0), 2) AS non_product_fees_net_revenue,
+            ROUND(COALESCE(SUM(CASE WHEN NOT is_non_product AND sku_net_rev <= 0 THEN sku_net_rev END), 0), 2) AS excluded_non_positive_sku_net_revenue,
+            ROUND(COALESCE(SUM(sku_net_rev), 0), 2) AS system_total_net_revenue
+        FROM product_net
+        """
+    ).fetchone()
+
+    abc_base_rev, fees_rev, excl_sku_rev, sys_total_rev = [float(x) for x in reconciliation_row]
+    reconciled_sum = round(abc_base_rev + fees_rev + excl_sku_rev, 2)
+
     con.close()
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -140,8 +162,17 @@ def run_abc_analysis(db_path: Path = DB_PATH) -> dict:
     top_products.write_csv(REPORTS_DIR / "abc_top_products.csv")
 
     return {
+        "abc_basis": "Net revenue (gross sales minus returns) of physical products with net_revenue > 0",
         "total_positive_skus": int(abc_summary.select(pl.col("sku_count").sum()).item()),
         "total_positive_revenue": round(float(abc_summary.select(pl.col("total_revenue").sum()).item()), 2),
+        "revenue_reconciliation": {
+            "abc_base_net_revenue": abc_base_rev,
+            "non_product_fees_net_revenue": fees_rev,
+            "excluded_non_positive_sku_net_revenue": excl_sku_rev,
+            "sum_of_parts": reconciled_sum,
+            "system_total_net_revenue": sys_total_rev,
+            "reconciled_100pct": abs(reconciled_sum - sys_total_rev) < 0.01,
+        },
         "classes": abc_summary.to_dicts(),
         "query_time_ms": elapsed_ms,
     }

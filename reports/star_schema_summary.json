@@ -11,5 +11,13 @@
   "fact_sales_net_revenue": 9748131.07,
   "agg_daily_net_revenue": 9748131.07,
   "reconciled_100pct": true,
-  "build_time_ms": 1421.89
+  "return_rate_by_value": {
+    "all_transactions_gross": 10642110.8,
+    "all_transactions_returns": -893979.73,
+    "all_transactions_return_rate_by_value_pct": 8.4,
+    "physical_products_gross": 10247219.32,
+    "physical_products_returns": -475901.16,
+    "physical_products_return_rate_by_value_pct": 4.64
+  },
+  "build_time_ms": 1849.03
 }
