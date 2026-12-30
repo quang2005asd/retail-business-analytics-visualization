@@ -1,0 +1,6 @@
+endpoint,n,min_ms,mean_ms,p50_ms,p95_ms,max_ms,meets_1500ms_target
+/kpi,100,13.87,45.17,38.9,94.29,172.7,True
+/revenue/trend,100,17.51,39.16,37.07,67.9,109.08,True
+/abc,100,31.42,143.85,102.42,380.46,1065.71,True
+/rfm,100,19.82,76.96,68.13,134.38,379.62,True
+/filters/options,100,9.73,52.17,34.84,135.31,410.82,True
