@@ -43,6 +43,7 @@ def run_abc_analysis(db_path: Path = DB_PATH) -> dict:
                 ROUND(SUM(f.line_amount), 2) AS net_revenue
             FROM fact_sales f
             JOIN dim_product p ON f.product_key = p.product_key
+            WHERE NOT p.is_non_product
             GROUP BY p.product_key, p.stock_code, p.description, p.category
             HAVING SUM(f.line_amount) > 0
         ),

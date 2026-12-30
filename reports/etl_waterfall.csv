@@ -1,0 +1,8 @@
+step,delta,remaining
+1. Raw input rows,541909,541909
+2. Exact duplicates removed,-5268,536641
+3a. 'C' cancellations (UnitPrice > 0 -> stg_returns),-9251,527390
+"3b. 'C' cancellations (UnitPrice <= 0, dropped)",0,527390
+3c. Non-'C' negative qty (UnitPrice > 0 -> stg_returns),0,527390
+"3d. Non-'C' negative qty / stock adjustments (UnitPrice <= 0, dropped)",-1336,526054
+"4. Non-cancellation invalid price (UnitPrice <= 0, dropped)",-1176,524878

@@ -64,12 +64,19 @@ def load_raw_data() -> pl.DataFrame:
 
 
 def run_etl_audit(df: pl.DataFrame) -> tuple[dict, pl.DataFrame, pl.DataFrame]:
-    """Audit raw data quality and split valid sales from cancellations/errors."""
+    """Audit raw data quality with a closed row-count waterfall and split streams."""
     total_raw_rows = df.height
 
-    # Flag each data quality dimension on raw rows
-    df_flagged = df.with_columns(
-        is_exact_duplicate=df.is_duplicated(),
+    # Step 1: Deduplicate after counting exact duplicates
+    exact_duplicate_rows = df.filter(df.is_duplicated()).height
+    df_dedup = df.unique(maintain_order=True)
+    duplicates_removed = total_raw_rows - df_dedup.height
+    rows_after_dedup = df_dedup.height
+
+    # Step 2: Flag mutually exclusive audit dimensions on the post-dedup base
+    df_flagged = df_dedup.with_columns(
+        is_cancel_c=pl.col("InvoiceNo").str.starts_with("C").fill_null(False),
+        is_neg_qty=(pl.col("Quantity") < 0),
         is_cancellation=(
             pl.col("InvoiceNo").str.starts_with("C").fill_null(False)
             | (pl.col("Quantity") < 0)
@@ -79,53 +86,120 @@ def run_etl_audit(df: pl.DataFrame) -> tuple[dict, pl.DataFrame, pl.DataFrame]:
         line_amount=(pl.col("Quantity") * pl.col("UnitPrice")),
     )
 
-    exact_duplicate_rows = df_flagged.filter(pl.col("is_exact_duplicate")).height
-    cancellation_rows = df_flagged.filter(pl.col("is_cancellation")).height
-    invalid_price_rows = df_flagged.filter(
+    # Sub-counts on post-dedup base (splitting 'C' vs non-'C' negative quantity)
+    cancel_c_valid_price_df = df_flagged.filter(pl.col("is_cancel_c") & ~pl.col("is_invalid_price"))
+    cancel_c_invalid_price_df = df_flagged.filter(pl.col("is_cancel_c") & pl.col("is_invalid_price"))
+
+    neg_qty_non_c_valid_price_df = df_flagged.filter(
+        ~pl.col("is_cancel_c") & pl.col("is_neg_qty") & ~pl.col("is_invalid_price")
+    )
+    neg_qty_non_c_invalid_price_df = df_flagged.filter(
+        ~pl.col("is_cancel_c") & pl.col("is_neg_qty") & pl.col("is_invalid_price")
+    )
+
+    non_cancel_invalid_price_df = df_flagged.filter(
         ~pl.col("is_cancellation") & pl.col("is_invalid_price")
-    ).height
-    missing_customer_raw_rows = df_flagged.filter(pl.col("is_missing_customer")).height
+    )
 
-    # Deduplicate after counting duplicates for transparent reporting
-    df_dedup = df_flagged.unique(maintain_order=True)
-    duplicates_removed = total_raw_rows - df_dedup.height
+    valid_sales = df_flagged.filter(~pl.col("is_cancellation") & ~pl.col("is_invalid_price"))
+    returns_df = df_flagged.filter(pl.col("is_cancellation") & ~pl.col("is_invalid_price"))
 
-    # Split into valid sales vs returns/cancellations (with valid unit price)
-    valid_sales = df_dedup.filter(~pl.col("is_cancellation") & ~pl.col("is_invalid_price"))
-    returns_df = df_dedup.filter(pl.col("is_cancellation") & ~pl.col("is_invalid_price"))
+    # Closed waterfall: every branch sums to total_raw_rows
+    waterfall_steps = [
+        {"step": "1. Raw input rows", "delta": total_raw_rows, "remaining": total_raw_rows},
+        {"step": "2. Exact duplicates removed", "delta": -duplicates_removed, "remaining": rows_after_dedup},
+        {
+            "step": "3a. 'C' cancellations (UnitPrice > 0 -> stg_returns)",
+            "delta": -cancel_c_valid_price_df.height,
+            "remaining": rows_after_dedup - cancel_c_valid_price_df.height,
+        },
+        {
+            "step": "3b. 'C' cancellations (UnitPrice <= 0, dropped)",
+            "delta": -cancel_c_invalid_price_df.height,
+            "remaining": rows_after_dedup - cancel_c_valid_price_df.height - cancel_c_invalid_price_df.height,
+        },
+        {
+            "step": "3c. Non-'C' negative qty (UnitPrice > 0 -> stg_returns)",
+            "delta": -neg_qty_non_c_valid_price_df.height,
+            "remaining": (
+                rows_after_dedup
+                - cancel_c_valid_price_df.height
+                - cancel_c_invalid_price_df.height
+                - neg_qty_non_c_valid_price_df.height
+            ),
+        },
+        {
+            "step": "3d. Non-'C' negative qty / stock adjustments (UnitPrice <= 0, dropped)",
+            "delta": -neg_qty_non_c_invalid_price_df.height,
+            "remaining": (
+                rows_after_dedup
+                - cancel_c_valid_price_df.height
+                - cancel_c_invalid_price_df.height
+                - neg_qty_non_c_valid_price_df.height
+                - neg_qty_non_c_invalid_price_df.height
+            ),
+        },
+        {
+            "step": "4. Non-cancellation invalid price (UnitPrice <= 0, dropped)",
+            "delta": -non_cancel_invalid_price_df.height,
+            "remaining": valid_sales.height,
+        },
+    ]
 
+    waterfall_accounted_total = (
+        duplicates_removed
+        + cancel_c_valid_price_df.height
+        + cancel_c_invalid_price_df.height
+        + neg_qty_non_c_valid_price_df.height
+        + neg_qty_non_c_invalid_price_df.height
+        + non_cancel_invalid_price_df.height
+        + valid_sales.height
+    )
+
+    missing_customer_dedup_rows = df_flagged.filter(pl.col("is_missing_customer")).height
     valid_sales_missing_cid = valid_sales.filter(pl.col("is_missing_customer")).height
     valid_sales_with_cid = valid_sales.filter(~pl.col("is_missing_customer")).height
 
     gross_revenue = float(valid_sales.select(pl.col("line_amount").sum()).item() or 0.0)
+    returns_c_value = float(cancel_c_valid_price_df.select(pl.col("line_amount").sum()).item() or 0.0)
     returns_value = float(returns_df.select(pl.col("line_amount").sum()).item() or 0.0)
     net_revenue = gross_revenue + returns_value  # returns_value is negative
 
     valid_orders = valid_sales.select(pl.col("InvoiceNo").n_unique()).item()
-    return_orders = returns_df.select(pl.col("InvoiceNo").n_unique()).item()
+    return_c_orders = cancel_c_valid_price_df.select(pl.col("InvoiceNo").n_unique()).item()
     aov = gross_revenue / valid_orders if valid_orders else 0.0
-    return_rate_pct = (abs(returns_value) / gross_revenue * 100.0) if gross_revenue else 0.0
+    # Return rate computed specifically on 'C' cancellation invoices
+    return_rate_pct = (abs(returns_c_value) / gross_revenue * 100.0) if gross_revenue else 0.0
 
     audit_report = {
         "dataset": "UCI Online Retail (Dataset ID #352)",
         "total_raw_rows": total_raw_rows,
         "exact_duplicate_rows_involved": exact_duplicate_rows,
         "duplicate_rows_removed": duplicates_removed,
-        "rows_after_dedup": df_dedup.height,
-        "cancellation_or_negative_qty_rows": cancellation_rows,
-        "invalid_unit_price_rows": invalid_price_rows,
-        "missing_customer_id_raw_rows": missing_customer_raw_rows,
-        "missing_customer_id_raw_pct": round(missing_customer_raw_rows / total_raw_rows * 100, 2),
+        "rows_after_dedup": rows_after_dedup,
+        "cancel_invoice_c_rows": cancel_c_valid_price_df.height + cancel_c_invalid_price_df.height,
+        "cancel_c_valid_price_rows": cancel_c_valid_price_df.height,
+        "cancel_c_invalid_price_rows": cancel_c_invalid_price_df.height,
+        "neg_qty_non_cancel_rows": neg_qty_non_c_valid_price_df.height + neg_qty_non_c_invalid_price_df.height,
+        "neg_qty_non_cancel_valid_price_rows": neg_qty_non_c_valid_price_df.height,
+        "neg_qty_non_cancel_invalid_price_rows": neg_qty_non_c_invalid_price_df.height,
+        "non_cancel_invalid_price_rows": non_cancel_invalid_price_df.height,
+        "missing_customer_id_dedup_rows": missing_customer_dedup_rows,
+        "missing_customer_id_dedup_pct": round(missing_customer_dedup_rows / rows_after_dedup * 100, 2),
         "valid_sales_rows": valid_sales.height,
         "valid_sales_with_customer_id": valid_sales_with_cid,
         "valid_sales_missing_customer_id": valid_sales_missing_cid,
+        "waterfall_accounted_total": waterfall_accounted_total,
+        "waterfall_reconciled_100pct": waterfall_accounted_total == total_raw_rows,
+        "waterfall_steps": waterfall_steps,
         "valid_orders_count": valid_orders,
-        "return_orders_count": return_orders,
+        "return_orders_c_count": return_c_orders,
         "gross_revenue": round(gross_revenue, 2),
+        "returns_c_value": round(returns_c_value, 2),
         "returns_value": round(returns_value, 2),
         "net_revenue": round(net_revenue, 2),
         "aov_gross": round(aov, 2),
-        "return_rate_pct": round(return_rate_pct, 2),
+        "return_rate_c_pct": round(return_rate_pct, 2),
     }
 
     return audit_report, valid_sales, returns_df
@@ -245,8 +319,13 @@ def main() -> None:
     report_path = REPORTS_DIR / "etl_audit_report.json"
     report_path.write_text(json.dumps(audit_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    summary_rows = [{"metric": k, "value": str(v)} for k, v in audit_report.items() if k != "duckdb_verification"]
+    summary_rows = [
+        {"metric": k, "value": str(v)}
+        for k, v in audit_report.items()
+        if k not in ("duckdb_verification", "waterfall_steps")
+    ]
     pl.DataFrame(summary_rows).write_csv(REPORTS_DIR / "etl_audit_summary.csv")
+    pl.DataFrame(audit_report["waterfall_steps"]).write_csv(REPORTS_DIR / "etl_waterfall.csv")
 
     print("\n=== ETL AUDIT REPORT ===")
     print(json.dumps(audit_report, indent=2, ensure_ascii=False))

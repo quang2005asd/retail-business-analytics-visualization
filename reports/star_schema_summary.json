@@ -5,11 +5,11 @@
     "dim_customer": 4372,
     "dim_region": 38,
     "fact_sales": 534129,
-    "agg_sales_daily": 8704
+    "agg_sales_daily": 9728
   },
   "staging_net_revenue": 9748131.07,
   "fact_sales_net_revenue": 9748131.07,
   "agg_daily_net_revenue": 9748131.07,
   "reconciled_100pct": true,
-  "build_time_ms": 2060.25
+  "build_time_ms": 1421.89
 }

@@ -117,7 +117,13 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
             ROW_NUMBER() OVER (ORDER BY stock_code)::INTEGER AS product_key,
             stock_code,
             description,
+            (
+                NOT REGEXP_MATCHES(stock_code, '^[0-9]{5}[A-Za-z]*$')
+                AND NOT REGEXP_MATCHES(UPPER(stock_code), '^(DCGS|PADS)')
+            ) AS is_non_product,
             CASE
+                WHEN NOT REGEXP_MATCHES(stock_code, '^[0-9]{5}[A-Za-z]*$')
+                     AND NOT REGEXP_MATCHES(UPPER(stock_code), '^(DCGS|PADS)') THEN 'Non-Product / Fee & Adjustment'
                 WHEN REGEXP_MATCHES(UPPER(description), 'BAG|TOTE|PURSE|LUNCH BOX|SHOPPER') THEN 'Bags & Accessories'
                 WHEN REGEXP_MATCHES(UPPER(description), 'MUG|CUP|TEA|CAKE|PLATE|BOWL|JAR|GLASS|KITCHEN|CUTLERY|TRAY') THEN 'Kitchen & Dining'
                 WHEN REGEXP_MATCHES(UPPER(description), 'LIGHT|LANTERN|CANDLE|HOLDER|LAMP|T-LIGHT') THEN 'Lighting & Candles'

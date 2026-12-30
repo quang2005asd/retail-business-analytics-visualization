@@ -1,10 +1,29 @@
-"""Verification tests for DuckDB Star Schema, ABC/Pareto, and RFM modules."""
+"""Verification tests for ETL waterfall, DuckDB Star Schema, ABC/Pareto, and RFM."""
 
+import json
 from pathlib import Path
 
 import duckdb
 
-DB_PATH = Path(__file__).resolve().parents[2] / "data" / "processed" / "retail_clean.duckdb"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DB_PATH = PROJECT_ROOT / "data" / "processed" / "retail_clean.duckdb"
+AUDIT_REPORT_PATH = PROJECT_ROOT / "reports" / "etl_audit_report.json"
+
+
+def test_etl_waterfall_and_split_c() -> None:
+    report = json.loads(AUDIT_REPORT_PATH.read_text(encoding="utf-8"))
+    assert report["total_raw_rows"] == 541909
+    assert report["waterfall_reconciled_100pct"] is True
+    assert report["waterfall_accounted_total"] == report["total_raw_rows"]
+
+    # Both 'C' cancellations and non-'C' negative qty rows are tracked separately
+    assert report["cancel_invoice_c_rows"] > 0
+    assert report["neg_qty_non_cancel_rows"] > 0
+    assert report["return_rate_c_pct"] > 0
+
+    # Net revenue remains unchanged and reconciled
+    assert report["net_revenue"] == 9748131.07
+    assert report["duckdb_verification"]["matches_polars_100pct"] is True
 
 
 def test_star_schema_integrity_and_reconciliation() -> None:
@@ -32,6 +51,7 @@ def test_star_schema_integrity_and_reconciliation() -> None:
         # Check 100% net revenue reconciliation
         fact_net = con.execute("SELECT ROUND(SUM(line_amount), 2) FROM fact_sales").fetchone()[0]
         agg_net = con.execute("SELECT ROUND(SUM(net_revenue), 2) FROM agg_sales_daily").fetchone()[0]
+        assert fact_net == 9748131.07
         assert abs(fact_net - agg_net) < 0.01
     finally:
         con.close()
@@ -50,6 +70,18 @@ def test_abc_pareto_invariants() -> None:
             "SELECT COUNT(*) FROM analytics_abc_products WHERE net_revenue <= 0"
         ).fetchone()[0]
         assert min_neg == 0
+
+        # Ensure no non-product fee/adjustment codes leak into ABC ranking
+        fee_leaks = con.execute(
+            """
+            SELECT COUNT(*)
+            FROM analytics_abc_products a
+            JOIN dim_product p ON a.product_key = p.product_key
+            WHERE p.is_non_product = TRUE
+               OR UPPER(a.stock_code) IN ('POST', 'DOT', 'M', 'B', 'CRUK', 'BANK CHARGES', 'C2', 'D', 'S', 'AMAZONFEE')
+            """
+        ).fetchone()[0]
+        assert fee_leaks == 0
 
         class_a_pct = con.execute(
             """

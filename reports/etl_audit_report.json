@@ -4,25 +4,70 @@
   "exact_duplicate_rows_involved": 10147,
   "duplicate_rows_removed": 5268,
   "rows_after_dedup": 536641,
-  "cancellation_or_negative_qty_rows": 10624,
-  "invalid_unit_price_rows": 1181,
-  "missing_customer_id_raw_rows": 135080,
-  "missing_customer_id_raw_pct": 24.93,
+  "cancel_invoice_c_rows": 9251,
+  "cancel_c_valid_price_rows": 9251,
+  "cancel_c_invalid_price_rows": 0,
+  "neg_qty_non_cancel_rows": 1336,
+  "neg_qty_non_cancel_valid_price_rows": 0,
+  "neg_qty_non_cancel_invalid_price_rows": 1336,
+  "non_cancel_invalid_price_rows": 1176,
+  "missing_customer_id_dedup_rows": 135037,
+  "missing_customer_id_dedup_pct": 25.16,
   "valid_sales_rows": 524878,
   "valid_sales_with_customer_id": 392692,
   "valid_sales_missing_customer_id": 132186,
+  "waterfall_accounted_total": 541909,
+  "waterfall_reconciled_100pct": true,
+  "waterfall_steps": [
+    {
+      "step": "1. Raw input rows",
+      "delta": 541909,
+      "remaining": 541909
+    },
+    {
+      "step": "2. Exact duplicates removed",
+      "delta": -5268,
+      "remaining": 536641
+    },
+    {
+      "step": "3a. 'C' cancellations (UnitPrice > 0 -> stg_returns)",
+      "delta": -9251,
+      "remaining": 527390
+    },
+    {
+      "step": "3b. 'C' cancellations (UnitPrice <= 0, dropped)",
+      "delta": 0,
+      "remaining": 527390
+    },
+    {
+      "step": "3c. Non-'C' negative qty (UnitPrice > 0 -> stg_returns)",
+      "delta": 0,
+      "remaining": 527390
+    },
+    {
+      "step": "3d. Non-'C' negative qty / stock adjustments (UnitPrice <= 0, dropped)",
+      "delta": -1336,
+      "remaining": 526054
+    },
+    {
+      "step": "4. Non-cancellation invalid price (UnitPrice <= 0, dropped)",
+      "delta": -1176,
+      "remaining": 524878
+    }
+  ],
   "valid_orders_count": 19960,
-  "return_orders_count": 3836,
+  "return_orders_c_count": 3836,
   "gross_revenue": 10642110.8,
+  "returns_c_value": -893979.73,
   "returns_value": -893979.73,
   "net_revenue": 9748131.07,
   "aov_gross": 533.17,
-  "return_rate_pct": 8.4,
+  "return_rate_c_pct": 8.4,
   "duckdb_verification": {
     "duckdb_net_revenue": 9748131.07,
     "matches_polars_100pct": true,
-    "rfm_query_time_ms": 51.63,
+    "rfm_query_time_ms": 134.18,
     "rfm_total_customers": 4338
   },
-  "total_pipeline_time_ms": 3316.31
+  "total_pipeline_time_ms": 8796.16
 }
