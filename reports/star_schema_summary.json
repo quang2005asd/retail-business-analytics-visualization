@@ -5,7 +5,7 @@
     "dim_customer": 4372,
     "dim_region": 38,
     "fact_sales": 534129,
-    "agg_sales_daily": 9728
+    "agg_sales_daily": 11732
   },
   "staging_net_revenue": 9748131.07,
   "fact_sales_net_revenue": 9748131.07,
@@ -19,5 +19,13 @@
     "physical_products_returns": -475901.16,
     "physical_products_return_rate_by_value_pct": 4.64
   },
-  "build_time_ms": 1849.03
+  "category_coverage": {
+    "total_physical_skus": 3922,
+    "classified_physical_skus": 3008,
+    "classified_sku_pct": 76.7,
+    "classified_revenue": 8466986.31,
+    "total_physical_revenue": 9771318.16,
+    "classified_revenue_pct": 86.65
+  },
+  "build_time_ms": 2524.98
 }

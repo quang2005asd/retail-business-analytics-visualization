@@ -10,12 +10,22 @@ Kimball-style Star Schema:
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 
 import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from backend.etl.category_rules import (  # noqa: E402
+    DEFAULT_CATEGORY,
+    build_category_sql_case,
+    build_cost_ratio_sql_case,
+)
+
 DB_PATH = PROJECT_ROOT / "data" / "processed" / "retail_clean.duckdb"
 REPORTS_DIR = PROJECT_ROOT / "reports"
 
@@ -95,9 +105,12 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
         """
     )
 
-    # 3. dim_product (keyword-based category mapping per syllabus 4.2)
+    # 3. dim_product (phân loại nhóm hàng từ category_rules.py + tỷ lệ giá vốn giả định)
+    category_sql = build_category_sql_case("description", "is_non_product")
+    cost_ratio_sql = build_cost_ratio_sql_case("category", "is_non_product")
+
     con.execute(
-        """
+        f"""
         CREATE TABLE dim_product AS
         WITH ranked_desc AS (
             SELECT
@@ -109,30 +122,33 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
             GROUP BY StockCode, Description
         ),
         unique_products AS (
-            SELECT StockCode AS stock_code, Description AS description
+            SELECT
+                StockCode AS stock_code,
+                Description AS description,
+                (
+                    NOT REGEXP_MATCHES(StockCode, '^[0-9]{{5}}[A-Za-z]*$')
+                    AND NOT REGEXP_MATCHES(UPPER(StockCode), '^(DCGS|PADS)')
+                ) AS is_non_product
             FROM ranked_desc
             WHERE rn = 1
+        ),
+        with_category AS (
+            SELECT
+                ROW_NUMBER() OVER (ORDER BY stock_code)::INTEGER AS product_key,
+                stock_code,
+                description,
+                is_non_product,
+                {category_sql} AS category
+            FROM unique_products
         )
         SELECT
-            ROW_NUMBER() OVER (ORDER BY stock_code)::INTEGER AS product_key,
+            product_key,
             stock_code,
             description,
-            (
-                NOT REGEXP_MATCHES(stock_code, '^[0-9]{5}[A-Za-z]*$')
-                AND NOT REGEXP_MATCHES(UPPER(stock_code), '^(DCGS|PADS)')
-            ) AS is_non_product,
-            CASE
-                WHEN NOT REGEXP_MATCHES(stock_code, '^[0-9]{5}[A-Za-z]*$')
-                     AND NOT REGEXP_MATCHES(UPPER(stock_code), '^(DCGS|PADS)') THEN 'Non-Product / Fee & Adjustment'
-                WHEN REGEXP_MATCHES(UPPER(description), 'BAG|TOTE|PURSE|LUNCH BOX|SHOPPER') THEN 'Bags & Accessories'
-                WHEN REGEXP_MATCHES(UPPER(description), 'MUG|CUP|TEA|CAKE|PLATE|BOWL|JAR|GLASS|KITCHEN|CUTLERY|TRAY') THEN 'Kitchen & Dining'
-                WHEN REGEXP_MATCHES(UPPER(description), 'LIGHT|LANTERN|CANDLE|HOLDER|LAMP|T-LIGHT') THEN 'Lighting & Candles'
-                WHEN REGEXP_MATCHES(UPPER(description), 'CHRISTMAS|XMAS|TREE|SANTA|EASTER|PARTY|BUNTING|GARLAND') THEN 'Seasonal & Party'
-                WHEN REGEXP_MATCHES(UPPER(description), 'HEART|FRAME|SIGN|CLOCK|WALL|HANGING|VINTAGE|BOX|TIN') THEN 'Home Decor & Gifts'
-                WHEN REGEXP_MATCHES(UPPER(description), 'PEN|PENCIL|CARD|WRAP|PAPER|TAPE|STICKER|NOTEBOOK') THEN 'Stationery & Wrap'
-                ELSE 'General Merchandise'
-            END AS category
-        FROM unique_products
+            is_non_product,
+            category,
+            {cost_ratio_sql} AS cost_ratio
+        FROM with_category
         ORDER BY product_key
         """
     )
@@ -200,7 +216,7 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
         """
     )
 
-    # 6. fact_sales (controlled COGS assumption: 65% of revenue by default for demo margin)
+    # 6. fact_sales (giá vốn giả định theo từng nhóm hàng; mã phi sản phẩm không tính lợi nhuận)
     con.execute(
         """
         CREATE TABLE fact_sales AS
@@ -214,9 +230,19 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
             s.is_return,
             s.Quantity::BIGINT AS quantity,
             s.UnitPrice::DOUBLE AS unit_price,
+            CASE
+                WHEN p.is_non_product THEN 0.0
+                ELSE ROUND(s.UnitPrice * p.cost_ratio, 4)
+            END AS unit_cost,
             ROUND(s.line_amount, 2) AS line_amount,
-            ROUND(s.line_amount * 0.65, 2) AS estimated_cost,
-            ROUND(s.line_amount * 0.35, 2) AS gross_profit,
+            CASE
+                WHEN p.is_non_product THEN 0.0
+                ELSE ROUND(s.line_amount * p.cost_ratio, 2)
+            END AS estimated_cost,
+            CASE
+                WHEN p.is_non_product THEN 0.0
+                ELSE ROUND(s.line_amount * (1.0 - p.cost_ratio), 2)
+            END AS gross_profit,
             s.InvoiceDate AS invoice_timestamp
         FROM stg_all_transactions s
         JOIN dim_date d ON CAST(s.InvoiceDate AS DATE) = d.full_date
@@ -276,6 +302,19 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
     ).fetchone()
     all_gross, all_ret, prod_gross, prod_ret = [float(x) for x in return_metrics]
 
+    cat_coverage = con.execute(
+        f"""
+        SELECT
+            COUNT(DISTINCT CASE WHEN NOT p.is_non_product THEN p.product_key END) AS total_physical_skus,
+            COUNT(DISTINCT CASE WHEN NOT p.is_non_product AND p.category <> '{DEFAULT_CATEGORY}' THEN p.product_key END) AS classified_skus,
+            ROUND(SUM(CASE WHEN NOT p.is_non_product THEN f.line_amount ELSE 0 END), 2) AS total_physical_rev,
+            ROUND(SUM(CASE WHEN NOT p.is_non_product AND p.category <> '{DEFAULT_CATEGORY}' THEN f.line_amount ELSE 0 END), 2) AS classified_rev
+        FROM fact_sales f
+        JOIN dim_product p ON f.product_key = p.product_key
+        """
+    ).fetchone()
+    tot_phys_skus, cls_skus, tot_phys_rev, cls_rev = [float(x) for x in cat_coverage]
+
     counts = {
         "dim_date": con.execute("SELECT COUNT(*) FROM dim_date").fetchone()[0],
         "dim_product": con.execute("SELECT COUNT(*) FROM dim_product").fetchone()[0],
@@ -304,6 +343,14 @@ def build_star_schema(db_path: Path = DB_PATH) -> dict:
             "physical_products_gross": prod_gross,
             "physical_products_returns": prod_ret,
             "physical_products_return_rate_by_value_pct": round(abs(prod_ret) / prod_gross * 100, 2),
+        },
+        "category_coverage": {
+            "total_physical_skus": int(tot_phys_skus),
+            "classified_physical_skus": int(cls_skus),
+            "classified_sku_pct": round(cls_skus / tot_phys_skus * 100, 2) if tot_phys_skus else 0.0,
+            "classified_revenue": cls_rev,
+            "total_physical_revenue": tot_phys_rev,
+            "classified_revenue_pct": round(cls_rev / tot_phys_rev * 100, 2) if tot_phys_rev else 0.0,
         },
         "build_time_ms": elapsed_ms,
     }
